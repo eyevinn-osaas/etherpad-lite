@@ -183,8 +183,9 @@ describe(__filename, function () {
 
               it('re-import to read-write pad ID gives 200 OK', async function () {
                 // The new pad ID must differ from testPadId because Etherpad refuses to import
-                // .etherpad files on top of a pad that already has edits.
-                let req = agent.post(`/p/${testPadId}_import/import`)
+                // .etherpad files on top of a pad that already has edits. Each import also gets
+                // its own pad.
+                let req = agent.post(`/p/${testPadId}_import_${exportType}/import`)
                     .set("authorization", await common.generateJWTToken())
                     .attach('file', Buffer.from(text), {
                       filename: `/test.${exportType}`,
@@ -199,17 +200,16 @@ describe(__filename, function () {
       }
     });
 
-    describe('Import/Export tests requiring AbiWord/LibreOffice', function () {
+    describe('Import/Export tests requiring LibreOffice', function () {
       before(async function () {
-        if ((!settings.abiword || settings.abiword.indexOf('/') === -1) &&
-            (!settings.soffice || settings.soffice.indexOf('/') === -1)) {
+        if (!settings.soffice || settings.soffice.indexOf('/') === -1) {
           this.skip();
         }
       });
 
       // For some reason word import does not work in testing..
       // TODO: fix support for .doc files..
-      it('Tries to import .doc that uses soffice or abiword', async function () {
+      it('Tries to import .doc that uses soffice', async function () {
         await agent.post(`/p/${testPadId}/import`)
             .set("authorization", await common.generateJWTToken())
             .attach('file', wordDoc, {filename: '/test.doc', contentType: 'application/msword'})
@@ -230,7 +230,15 @@ describe(__filename, function () {
             .expect((res:any) => assert(res.body.length >= 9000));
       });
 
-      it('Tries to import .docx that uses soffice or abiword', async function () {
+      it('exports DOCX', async function () {
+        await agent.get(`/p/${testPadId}/export/docx`)
+            .set("authorization", await common.generateJWTToken())
+            .buffer(true).parse(superagent.parse['application/octet-stream'])
+            .expect(200)
+            .expect((res:any) => assert(res.body.length >= 4000));
+      });
+
+      it('Tries to import .docx that uses soffice', async function () {
         await agent.post(`/p/${testPadId}/import`)
             .set("authorization", await common.generateJWTToken())
             .attach('file', wordXDoc, {
@@ -255,7 +263,15 @@ describe(__filename, function () {
             .expect((res:any) => assert(res.body.length >= 9100));
       });
 
-      it('Tries to import .pdf that uses soffice or abiword', async function () {
+      it('exports DOCX from imported DOCX', async function () {
+        await agent.get(`/p/${testPadId}/export/docx`)
+            .set("authorization", await common.generateJWTToken())
+            .buffer(true).parse(superagent.parse['application/octet-stream'])
+            .expect(200)
+            .expect((res:any) => assert(res.body.length >= 4000));
+      });
+
+      it('Tries to import .pdf that uses soffice', async function () {
         await agent.post(`/p/${testPadId}/import`)
             .set("authorization", await common.generateJWTToken())
             .attach('file', pdfDoc, {filename: '/test.pdf', contentType: 'application/pdf'})
@@ -276,7 +292,7 @@ describe(__filename, function () {
             .expect((res:any) => assert(res.body.length >= 1000));
       });
 
-      it('Tries to import .odt that uses soffice or abiword', async function () {
+      it('Tries to import .odt that uses soffice', async function () {
         await agent.post(`/p/${testPadId}/import`)
             .set("authorization", await common.generateJWTToken())
             .attach('file', odtDoc, {filename: '/test.odt', contentType: 'application/odt'})
@@ -296,11 +312,14 @@ describe(__filename, function () {
             .expect(200)
             .expect((res:any) => assert(res.body.length >= 7000));
       });
-    }); // End of AbiWord/LibreOffice tests.
+    }); // End of LibreOffice tests.
+
+    // A fresh pad, so the .etherpad file is imported on top of an empty pad.
+    const etherpadPadId = `${testPadId}_etherpad`;
 
     it('Tries to import .etherpad', async function () {
       this.timeout(3000);
-      await agent.post(`/p/${testPadId}/import`)
+      await agent.post(`/p/${etherpadPadId}/import`)
           .set("authorization", await common.generateJWTToken())
           .attach('file', etherpadDoc, {
             filename: '/test.etherpad',
@@ -317,7 +336,7 @@ describe(__filename, function () {
 
     it('exports Etherpad', async function () {
       this.timeout(3000);
-      await agent.get(`/p/${testPadId}/export/etherpad`)
+      await agent.get(`/p/${etherpadPadId}/export/etherpad`)
           .set("authorization", await common.generateJWTToken())
           .buffer(true).parse(superagent.parse.text)
           .expect(200)
@@ -326,11 +345,58 @@ describe(__filename, function () {
 
     it('exports HTML for this Etherpad file', async function () {
       this.timeout(3000);
-      await agent.get(`/p/${testPadId}/export/html`)
+      await agent.get(`/p/${etherpadPadId}/export/html`)
           .set("authorization", await common.generateJWTToken())
           .expect(200)
           .expect('content-type', 'text/html; charset=utf-8')
           .expect(/<ul class="bullet"><li><ul class="bullet"><li>hello<\/ul><\/li><\/ul>/);
+    });
+
+    it('keeps the creator when a .etherpad import names a different creator', async function () {
+      this.timeout(3000);
+      // Each cookie-less request is a different author, so this pad's creator isn't the importer.
+      const padId = `${testPadId}_creator`;
+      await agent.post(`/p/${padId}/import`)
+          .set("authorization", await common.generateJWTToken())
+          .attach('file', padText, {filename: '/test.txt', contentType: 'text/plain'})
+          .expect(200);
+      padManager.unloadPad(padId);
+      const creator = await (await padManager.getPad(padId)).getRevisionAuthor(0);
+      await agent.post(`/p/${padId}/import`)
+          .set("authorization", await common.generateJWTToken())
+          .attach('file', etherpadDoc, {
+            filename: '/test.etherpad',
+            contentType: 'application/etherpad',
+          })
+          .expect(200)
+          .expect((res:any) => assert.equal(res.body.message, 'ok'));
+      padManager.unloadPad(padId);
+      assert.equal(await (await padManager.getPad(padId)).getRevisionAuthor(0), creator);
+    });
+
+    it('imports .etherpad into a pad created with createPad', async function () {
+      this.timeout(3000);
+      const padId = `${testPadId}_apicreated`;
+      await agent.get(`${endPoint('createPad')}?padID=${padId}&text=api`)
+          .set("authorization", await common.generateJWTToken())
+          .expect(200)
+          .expect((res:any) => assert.equal(res.body.code, 0));
+      await agent.post(`/p/${padId}/import`)
+          .set("authorization", await common.generateJWTToken())
+          .attach('file', etherpadDoc, {
+            filename: '/test.etherpad',
+            contentType: 'application/etherpad',
+          })
+          .expect(200)
+          .expect((res:any) => assert.deepEqual(res.body, {
+            code: 0,
+            message: 'ok',
+            data: {directDatabaseAccess: true},
+          }));
+      padManager.unloadPad(padId);
+      const pad = await padManager.getPad(padId);
+      assert.equal(await pad.getRevisionAuthor(0), 'a.etherpad-system');
+      assert.match(pad.text(), /hello/);
     });
 
     it('Tries to import unsupported file type', async function () {
@@ -403,8 +469,6 @@ describe(__filename, function () {
         // that a buggy makeGoodExport() doesn't cause checks to accidentally pass.
         const records = makeGoodExport();
         await deleteTestPad();
-        const importedPads = await importEtherpad(records)
-        console.log(importedPads)
         await importEtherpad(records)
             .expect(200)
             .expect('Content-Type', /json/)
@@ -599,7 +663,7 @@ describe(__filename, function () {
             .expect((res:any) => assert.equal(res.text, 'ofoo\n'));
       });
 
-      it('txt request rev test1 is 403', async function () {
+      it('txt request rev test1 returns 500 with error message', async function () {
         await agent.get(`/p/${testPadId}/test1/export/txt`)
             .set("authorization", await common.generateJWTToken())
             .expect(500)

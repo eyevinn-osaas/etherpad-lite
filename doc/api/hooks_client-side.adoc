@@ -211,6 +211,34 @@ The return value of this hook will add elements into the "lineMarkerAttribute"
 category, making the aceDomLineProcessLineAttributes hook (documented below)
 call for those elements.
 
+=== aceRegisterLineAttributes
+
+Called from: `src/static/js/ace2_inner.ts`
+
+Things in context: None
+
+Tells Etherpad which line attributes should be preserved when a user presses
+Enter to split a line. Without this hook, custom line attributes (such as
+headings or alignment) are lost when a line is split.
+
+The return value should be an array of attribute names:
+
+[source,javascript]
+----
+exports.aceRegisterLineAttributes = function(){
+  return [ 'heading' ];
+}
+----
+
+When Enter is pressed on a line that has a registered attribute:
+
+* **Middle or end of line:** the attribute is copied to the new line below.
+* **Start of line (column 0):** the attribute moves down with the text content,
+  and the now-empty line above is cleared.
+
+This is backwards compatible — on Etherpad versions that do not have this hook,
+the registration is silently ignored.
+
 === aceInitialized
 
 Called from: `src/static/js/ace2_inner.js`
@@ -326,6 +354,17 @@ Called from: `src/static/js/chat.js`
 This hook runs on the client side whenever the user sends a new chat message.
 Plugins can mutate the message object to change the message text or add metadata
 to control how the message will be rendered by the `chatNewMessage` hook.
+
+Only two properties of a client-sent message reach the server: `text` and
+`customMetadata`. Put rendering metadata in `message.customMetadata`; any other
+property a plugin adds (for example `authorId`, `time`, `displayName` or a field
+of its own) is not forwarded, because those are set by the server. A `customMetadata`
+value is kept only when it serializes to no more than 4,096 bytes of UTF-8 JSON;
+a larger value is dropped silently and the message is still sent without it.
+`text` must be a string, and text longer than 10,000 characters is stored truncated.
+
+These limits apply to what a client sends. Metadata that a server-side hook
+(for example `chatNewMessage`) adds to the message is not subject to them.
 
 Context properties:
 

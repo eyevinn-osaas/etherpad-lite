@@ -18,6 +18,8 @@ import util from 'util';
 const webaccess = require('./express/webaccess');
 
 import SecretRotator from '../security/SecretRotator';
+import {setAdminSocketTokenSecrets} from '../utils/socketOrigin';
+import {adminFrameHeaders, isAdminPath} from '../utils/adminFramePolicy';
 
 let secretRotator: SecretRotator|null = null;
 const logger = log4js.getLogger('http');
@@ -65,7 +67,7 @@ const closeServer = async () => {
 };
 
 exports.createServer = async () => {
-  console.log('Report bugs at https://github.com/ether/etherpad-lite/issues');
+  console.log('Report bugs at https://github.com/ether/etherpad/issues');
 
   serverName = `Etherpad ${getGitCommit()} (https://etherpad.org)`;
 
@@ -127,7 +129,14 @@ exports.restartServer = async () => {
   }
 
   app.use((req, res, next) => {
-    // res.header("X-Frame-Options", "deny"); // breaks embedded pads
+    // No site-wide X-Frame-Options: it would break embedded pads. The admin UI
+    // is the exception and only allows its own origin to frame it.
+    // See utils/adminFramePolicy.ts.
+    if (isAdminPath(req.path)) {
+      for (const [name, value] of Object.entries(adminFrameHeaders(settings.adminFrameAncestors))) {
+        res.header(name, value);
+      }
+    }
     if (settings.ssl) {
       // we use SSL
       res.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -197,10 +206,19 @@ exports.restartServer = async () => {
     }
   }
   if (!secret) throw new Error('missing cookie signing secret');
+  const staticSecret = secret;
+  setAdminSocketTokenSecrets(() => {
+    const rotated = secretRotator?.secrets;
+    return Array.isArray(rotated) && rotated.length > 0 ? rotated : [staticSecret];
+  });
 
   app.use(cookieParser(secret, {}));
 
-  sessionStore = new SessionStore(settings.cookie.sessionRefreshInterval);
+  const store = new SessionStore(settings.cookie.sessionRefreshInterval);
+  if (settings.cookie.sessionCleanup !== false) {
+    store.startCleanup();
+  }
+  sessionStore = store;
   exports.sessionMiddleware = expressSession({
     rolling: true,
     secret,
@@ -209,7 +227,7 @@ exports.restartServer = async () => {
     saveUninitialized: false,
     // Set the cookie name to a javascript identifier compatible string. Makes code handling it
     // cleaner :)
-    name: 'express_sid',
+    name: `${settings.cookie.prefix}express_sid`,
     cookie: {
       maxAge: sessionLifetime || undefined, // Convert 0 to null.
       sameSite: settings.cookie.sameSite,

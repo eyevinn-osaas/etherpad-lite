@@ -1,13 +1,12 @@
 name: "Backend tests"
 
 # any branch is useful for testing before a PR is submitted
+# No paths-ignore: the Linux jobs are required status checks on develop (so
+# Dependabot auto-merge waits for them). A skipped workflow never reports, which
+# would leave docs-only PRs blocked forever.
 on:
   push:
-    paths-ignore:
-      - "doc/**"
   pull_request:
-    paths-ignore:
-      - "doc/**"
 
 permissions:
   contents: read
@@ -27,48 +26,50 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [">=20.0.0 <21.0.0", ">=22.0.0 <23.0.0", ">=24.0.0 <25.0.0"]
+        # Etherpad requires Node >= 24 (see package.json engines.node). Test the
+        # floor (24) and the current Active LTS (26).
+        node: ${{ fromJSON('[24, 26]') }}
     steps:
       -
         name: Checkout repository
-        uses: actions/checkout@v6
-      - uses: actions/cache@v5
-        name: Setup gnpm cache
-        if: always()
+        uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        name: Cache pnpm store
         with:
-          path: |
-             ${{ env.PNPM_HOME }}
-             ~/.local/share/gnpm
-             /usr/local/bin/gnpm
-             /usr/local/bin/gnpm-0.0.12
-          key: ${{ runner.os }}-gnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          path: ${{ env.PNPM_HOME }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-                  ${{ runner.os }}-gnpm-store-
-      - name: Setup gnpm
-        uses: SamTV12345/gnpm-setup@main
+            ${{ runner.os }}-pnpm-store-
+      - uses: pnpm/action-setup@v6.1.1
+        name: Install pnpm
         with:
-          version: 0.0.12
+          run_install: false
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
       -
         name: Install libreoffice
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.0
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
         with:
           packages: libreoffice libreoffice-pdfimport
           version: 1.0
       -
         name: Install all dependencies and symlink for ep_etherpad-lite
-        run: gnpm i --frozen-lockfile --runtimeVersion="${{ matrix.node }}"
+        run: pnpm i --frozen-lockfile
       - name: Install admin ui
         working-directory: admin
-        run: gnpm install  --runtimeVersion="${{ matrix.node }}"
+        run: pnpm install
       - name: Build admin ui
         working-directory: admin
-        run: gnpm build  --runtimeVersion="${{ matrix.node }}"
+        run: pnpm build
       -
         name: Run the backend tests
-        run: gnpm test  --runtimeVersion="${{ matrix.node }}"
+        run: pnpm test
       - name: Run the new vitest tests
         working-directory: src
-        run: gnpm run test:vitest  --runtimeVersion="${{ matrix.node }}"
+        run: pnpm run test:vitest
 
   withpluginsLinux:
     env:
@@ -83,101 +84,114 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [">=20.0.0 <21.0.0", ">=22.0.0 <23.0.0", ">=24.0.0 <25.0.0"]
+        node: ${{ fromJSON('[24, 26]') }}
     steps:
       -
         name: Checkout repository
-        uses: actions/checkout@v6
-      - uses: actions/cache@v5
-        name: Setup pnpm cache
-        if: always()
+        uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        name: Cache pnpm store
         with:
-          path: |
-            ${{ env.PNPM_HOME }}
-            ~/.local/share/gnpm
-            /usr/local/bin/gnpm
-            /usr/local/bin/gnpm-0.0.12
-          key: ${{ runner.os }}-gnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          path: ${{ env.PNPM_HOME }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ runner.os }}-gnpm-store-
-      - name: Setup gnpm
-        uses: SamTV12345/gnpm-setup@main
+            ${{ runner.os }}-pnpm-store-
+      - uses: pnpm/action-setup@v6.1.1
+        name: Install pnpm
         with:
-          version: 0.0.12
+          run_install: false
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
       -
         name: Install libreoffice
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.0
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
         with:
           packages: libreoffice libreoffice-pdfimport
           version: 1.0
       -
         name: Install all dependencies and symlink for ep_etherpad-lite
-        run: gnpm install --frozen-lockfile --runtimeVersion="${{ matrix.node }}"
+        run: pnpm install --frozen-lockfile
       - name: Build admin ui
         working-directory: admin
-        run: gnpm build   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm build
       -
         name: Install Etherpad plugins
         run: >
-          gnpm install --workspace-root
+          pnpm add -w
+          ep_ai_core
+          ep_ai_mcp
           ep_align
           ep_author_hover
           ep_cursortrace
+          ep_font_color
           ep_font_size
           ep_hash_auth
           ep_headings2
           ep_markdown
-          ep_readonly_guest
+          ep_guest
+          ep_post_data
           ep_set_title_on_pad
           ep_spellcheck
           ep_subscript_and_superscript
-          ep_table_of_contents   --runtimeVersion="${{ matrix.node }}"
+          ep_table_of_contents
       -
         name: Run the backend tests
-        run: gnpm test   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm test
       - name: Run the new vitest tests
         working-directory: src
-        run: gnpm run test:vitest   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm run test:vitest
 
+  # Windows tests only run on push to develop/master, not on PRs
   withoutpluginsWindows:
     env:
       PNPM_HOME: ~\\.pnpm-store
-    # run on pushes to any branch
-    # run on PRs from external forks
     if: |
-      (github.event_name != 'pull_request')
-      || (github.event.pull_request.head.repo.id != github.event.pull_request.base.repo.id)
+      github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        node: [">=20.0.0 <21.0.0", ">=22.0.0 <23.0.0", ">=24.0.0 <25.0.0"]
+        # Etherpad requires Node >= 24 (see package.json engines.node). Test the
+        # floor (24) and the current Active LTS (26).
+        # Windows needs libuv >= 1.52.1 (Node >= 24.16.0). Node 24.15.0's
+        # bundled libuv 1.51.0 has a stack buffer overrun in the Windows
+        # TCP-connect path (uv__tcp_connect) that the backend suite's localhost
+        # connection churn hits as a silent ELIFECYCLE crash
+        # (nodejs/node#63620, fixed in 24.16.0). The runner image can still
+        # pre-cache 24.15.0 for a bare "24", so this job sets check-latest: true
+        # to always resolve the newest 24.x / 26.x release instead of pinning.
+        node: ${{ fromJSON('[24, 26]') }}
     name: Windows without plugins
     runs-on: windows-latest
     steps:
       -
         name: Checkout repository
-        uses: actions/checkout@v6
-      - uses: actions/cache@v5
-        name: Setup pnpm cache
-        if: always()
+        uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        name: Cache pnpm store
         with:
-          path: |
-            ${{ env.PNPM_HOME }}
-            C:\gnpm\
-            C:\Users\runneradmin\AppData\Roaming\gnpm\
-          key: ${{ runner.os }}-gnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          path: ${{ env.PNPM_HOME }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ runner.os }}-gnpm-store-
-      - name: Setup gnpm
-        uses: SamTV12345/gnpm-setup@main
+            ${{ runner.os }}-pnpm-store-
+      - uses: pnpm/action-setup@v6.1.1
+        name: Install pnpm
         with:
-          version: 0.0.12
+          run_install: false
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+          cache: pnpm
       -
         name: Install all dependencies and symlink for ep_etherpad-lite
-        run: gnpm install --frozen-lockfile   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm install --frozen-lockfile
       - name: Build admin ui
         working-directory: admin
-        run: gnpm build   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm build
       -
         name:  Fix up the settings.json
         run: |
@@ -185,69 +199,82 @@ jobs:
           powershell -Command "(gc settings.json.holder) -replace '\"points\": 10', '\"points\": 1000' | Out-File -encoding ASCII settings.json"
       -
         name: Run the backend tests
+        shell: bash
         working-directory: src
-        run: gnpm test  --runtimeVersion="${{ matrix.node }}"
+        # --exit makes mocha call process.exit() after the run so a leaked handle
+        # cannot hang the job on Windows.
+        run: pnpm test -- --exit
       - name: Run the new vitest tests
         working-directory: src
-        run: gnpm run test:vitest  --runtimeVersion="${{ matrix.node }}"
+        run: pnpm run test:vitest
 
   withpluginsWindows:
     env:
       PNPM_HOME: ~\\.pnpm-store
-    # run on pushes to any branch
-    # run on PRs from external forks
     if: |
-      (github.event_name != 'pull_request')
-      || (github.event.pull_request.head.repo.id != github.event.pull_request.base.repo.id)
+      github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        node: [">=20.0.0 <21.0.0", ">=22.0.0 <23.0.0", ">=24.0.0 <25.0.0"]
+        # Etherpad requires Node >= 24 (see package.json engines.node). Test the
+        # floor (24) and the current Active LTS (26).
+        # Windows needs libuv >= 1.52.1 (Node >= 24.16.0). Node 24.15.0's
+        # bundled libuv 1.51.0 has a stack buffer overrun in the Windows
+        # TCP-connect path (uv__tcp_connect) that the backend suite's localhost
+        # connection churn hits as a silent ELIFECYCLE crash
+        # (nodejs/node#63620, fixed in 24.16.0). The runner image can still
+        # pre-cache 24.15.0 for a bare "24", so this job sets check-latest: true
+        # to always resolve the newest 24.x / 26.x release instead of pinning.
+        node: ${{ fromJSON('[24, 26]') }}
     name: Windows with Plugins
     runs-on: windows-latest
 
     steps:
       -
         name: Checkout repository
-        uses: actions/checkout@v6
-      - uses: actions/cache@v5
-        name: Setup pnpm cache
-        if: always()
+        uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        name: Cache pnpm store
         with:
-          path: |
-            ${{ env.PNPM_HOME }}
-            C:\gnpm\
-            C:\Users\runneradmin\AppData\Roaming\gnpm\
-          key: ${{ runner.os }}-gnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          path: ${{ env.PNPM_HOME }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
-            ${{ runner.os }}-gnpm-store-
-      - name: Setup gnpm
-        uses: SamTV12345/gnpm-setup@main
+            ${{ runner.os }}-pnpm-store-
+      - uses: pnpm/action-setup@v6.1.1
+        name: Install pnpm
         with:
-          version: 0.0.12
+          run_install: false
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+          cache: pnpm
       - name: Install dependencies
-        run: gnpm install --runtimeVersion="${{ matrix.node }}"
+        run: pnpm install
       - name: Build admin ui
         working-directory: admin
-        run: gnpm build --runtimeVersion="${{ matrix.node }}"
+        run: pnpm build
       -
         name: Install Etherpad plugins
-        # The --legacy-peer-deps flag is required to work around a bug in npm
-        # v7: https://github.com/npm/cli/issues/2199
         run: >
-          gnpm install --workspace-root
+          pnpm add -w
+          ep_ai_core
+          ep_ai_mcp
           ep_align
           ep_author_hover
           ep_cursortrace
+          ep_font_color
           ep_font_size
           ep_hash_auth
           ep_headings2
           ep_markdown
-          ep_readonly_guest
+          ep_guest
+          ep_post_data
           ep_set_title_on_pad
           ep_spellcheck
           ep_subscript_and_superscript
-          ep_table_of_contents   --runtimeVersion="${{ matrix.node }}"
+          ep_table_of_contents
       # Etherpad core dependencies must be installed after installing the
       # plugin's dependencies, otherwise npm will try to hoist common
       # dependencies by removing them from src/node_modules and installing them
@@ -259,7 +286,7 @@ jobs:
       # rules.
       -
         name: Install all dependencies and symlink for ep_etherpad-lite
-        run: gnpm install --frozen-lockfile   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm install --frozen-lockfile
       -
         name:  Fix up the settings.json
         run: |
@@ -267,8 +294,11 @@ jobs:
           powershell -Command "(gc settings.json.holder) -replace '\"points\": 10', '\"points\": 1000' | Out-File -encoding ASCII settings.json"
       -
         name: Run the backend tests
+        shell: bash
         working-directory: src
-        run: gnpm test   --runtimeVersion="${{ matrix.node }}"
+        # --exit makes mocha call process.exit() after the run so a leaked handle
+        # cannot hang the job on Windows.
+        run: pnpm test -- --exit
       - name: Run the new vitest tests
         working-directory: src
-        run: gnpm run test:vitest   --runtimeVersion="${{ matrix.node }}"
+        run: pnpm run test:vitest

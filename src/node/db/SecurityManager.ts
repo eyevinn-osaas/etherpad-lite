@@ -75,10 +75,13 @@ exports.checkAccess = async (padID:string, sessionCookie:string, token:string, u
   }
 
   // Authentication and authorization checks.
-  if (settings.loadTest) {
-    console.warn(
-        'bypassing socket.io authentication and authorization checks due to settings.loadTest');
-  } else if (settings.requireAuthentication) {
+  // settings.loadTest just short-circuits authn/authz; the user-facing
+  // warning about this configuration choice is logged from Settings.ts
+  // during settings load/reload, not on every request. Re-logging it
+  // here was costing ~4% of process CPU in the 100-400 author dive
+  // sweep (#7756): the routed-console-warn went through log4js's
+  // clustering dispatch on every message.
+  if (!settings.loadTest && settings.requireAuthentication) {
     if (userSettings == null) {
       authLogger.debug('access denied: authentication is required');
       return DENY;
@@ -120,14 +123,16 @@ exports.checkAccess = async (padID:string, sessionCookie:string, token:string, u
     return DENY;
   }
 
-  const grant = {
+  // Resolve the author only once access is granted, so a denied request does
+  // not leave an author record behind.
+  const grant = async () => ({
     accessStatus: 'grant',
     authorID: sessionAuthorID || await authorManager.getAuthorId(token, userSettings),
-  };
+  });
 
   if (!padID.includes('$')) {
     // Only group pads can be private, so there is nothing more to check for this non-group pad.
-    return grant;
+    return await grant();
   }
 
   if (!padExists) {
@@ -136,7 +141,7 @@ exports.checkAccess = async (padID:string, sessionCookie:string, token:string, u
       return DENY;
     }
     // Creating a group pad, so there is no public status to check.
-    return grant;
+    return await grant();
   }
 
   const pad = await padManager.getPad(padID);
@@ -146,5 +151,5 @@ exports.checkAccess = async (padID:string, sessionCookie:string, token:string, u
     return DENY;
   }
 
-  return grant;
+  return await grant();
 };

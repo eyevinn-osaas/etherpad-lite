@@ -1,9 +1,9 @@
 'use strict';
 
-import {linkInstaller, checkForMigration} from "ep_etherpad-lite/static/js/pluginfw/installer";
-import {persistInstalledPlugins} from "./commonPlugins";
-import fs from "node:fs";
-const settings = require('ep_etherpad-lite/node/utils/Settings');
+import {
+  linkInstaller, checkForMigration, persistInstalledPlugins, readInstalledPlugins,
+} from "ep_etherpad-lite/static/js/pluginfw/installer";
+import {filterUpdatablePluginNames} from "./commonPlugins";
 
 if (process.argv.length === 2) {
   console.error('Expected at least one argument!');
@@ -19,7 +19,9 @@ const possibleActions = [
   "rm",
   "remove",
   "ls",
-  "list"
+  "list",
+  "up",
+  "update"
 ]
 
 const install = ()=> {
@@ -65,14 +67,41 @@ const install = ()=> {
 
 const list = ()=>{
   const walk =  async () => {
-    const plugins = fs.readFileSync(settings.root+"/var/installed_plugins.json", "utf-8")
-    const pluginNames = JSON.parse(plugins).plugins.map((plugin: any) => plugin.name).join(", ")
+    const installed = await readInstalledPlugins();
+    const pluginNames = (installed?.plugins ?? []).map((plugin) => plugin.name).join(", ")
 
     console.log("Installed plugins are:", pluginNames)
   }
 
   (async () => {
     await walk();
+  })();
+}
+
+// Re-install every plugin in installed_plugins.json without a version pin so
+// the registry-latest gets resolved and overwrites the existing pinned copy
+// in src/plugin_packages/. ep_etherpad-lite is the vendored core, never
+// installed via the plugin path. filterUpdatablePluginNames also enforces
+// the ep_ prefix so a corrupted manifest cannot coerce us into installing
+// arbitrary npm packages, and de-duplicates repeats.
+const update = ()=> {
+  (async () => {
+    const installed = await readInstalledPlugins();
+    if (installed === null) {
+      console.log("No installed_plugins.json found — nothing to update");
+      return;
+    }
+    const names = filterUpdatablePluginNames(installed.plugins);
+    if (names.length === 0) {
+      console.log("No plugins installed — nothing to update");
+      return;
+    }
+    console.log(`Updating plugins to latest from registry: ${names.join(', ')}`);
+    await checkForMigration();
+    for (const name of names) {
+      await linkInstaller.installPlugin(name);
+    }
+    await persistInstalledPlugins();
   })();
 }
 
@@ -111,6 +140,12 @@ switch (action) {
     break;
   case "remove":
     remove(args.slice(1));
+    break;
+  case "up":
+    update();
+    break;
+  case "update":
+    update();
     break;
   default:
     console.error('Expected at least one argument!');

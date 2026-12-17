@@ -29,6 +29,24 @@ import html10n from './vendors/html10n';
 const padimpexp = (() => {
   let pad;
 
+  // The token the pad socket sends to prove that a request comes from an
+  // Etherpad page (see static/js/socketio.ts and node/utils/socketOrigin.ts).
+  // It is fetched from the same origin as the pad, so a page on another origin
+  // cannot read it. Resolves to null when it cannot be fetched; the server then
+  // falls back to its other origin checks.
+  const padSocketToken = async (): Promise<string|null> => {
+    if (pad == null || typeof pad.baseURL !== 'string') return null;
+    try {
+      // Required lazily, like pad.ts does, so this module keeps working when it
+      // is loaded on its own.
+      const {fetchPadSocketToken} = require('./socketio');
+      const base = new URL(pad.baseURL, window.location);
+      return await fetchPadSocketToken(new URL('pad-socket-token', base));
+    } catch (_err) {
+      return null;
+    }
+  };
+
   // /// import
   const addImportFrames = () => {
     $('#import .importframe').remove();
@@ -55,6 +73,12 @@ const padimpexp = (() => {
     $('#importarrow').stop(true, true).hide();
     $('#importstatusball').show();
     (async () => {
+      // Send the pad socket token along with the upload, so the server can tell
+      // this request comes from an Etherpad page even when the browser sends no
+      // Fetch Metadata and a reverse proxy rewrites Host.
+      const headers: Record<string, string> = {};
+      const token = await padSocketToken();
+      if (token != null) headers['x-pad-socket-token'] = token;
       const {code, message, data: {directDatabaseAccess} = {}} = await $.ajax({
         url: `${window.location.href.split('?')[0].split('#')[0]}/import`,
         method: 'POST',
@@ -63,6 +87,7 @@ const padimpexp = (() => {
         contentType: false,
         dataType: 'json',
         timeout: 25000,
+        headers,
       }).catch((err) => {
         if (err.responseJSON) return err.responseJSON;
         return {code: 2, message: 'Unknown import error'};
@@ -144,24 +169,18 @@ const padimpexp = (() => {
       $('#exportetherpada').attr('href', `${padRootPath}/export/etherpad`);
       $('#exportplaina').attr('href', `${padRootPath}/export/txt`);
 
-      // hide stuff thats not avaible if abiword/soffice is disabled
+      // DOCX and PDF are always available — soffice when configured,
+      // native pure-JS converters otherwise (issue #7538). ODT still
+      // requires soffice. The 'withoutPDF' branch (Windows soffice
+      // without PDF) is handled by the server-side cascade routing
+      // PDF through native; the UI link stays.
+      const wordFormat = clientVars.docxExport ? 'docx' : 'doc';
+      $('#exportworda').attr('href', `${padRootPath}/export/${wordFormat}`);
+      $('#exportpdfa').attr('href', `${padRootPath}/export/pdf`);
       if (clientVars.exportAvailable === 'no') {
-        $('#exportworda').remove();
-        $('#exportpdfa').remove();
         $('#exportopena').remove();
-
-        $('#importmessageabiword').show();
-      } else if (clientVars.exportAvailable === 'withoutPDF') {
-        $('#exportpdfa').remove();
-
-        $('#exportworda').attr('href', `${padRootPath}/export/doc`);
-        $('#exportopena').attr('href', `${padRootPath}/export/odt`);
-
-        $('#importexport').css({height: '142px'});
-        $('#importexportline').css({height: '142px'});
+        $('#importmessagenoconverter').prop('hidden', false);
       } else {
-        $('#exportworda').attr('href', `${padRootPath}/export/doc`);
-        $('#exportpdfa').attr('href', `${padRootPath}/export/pdf`);
         $('#exportopena').attr('href', `${padRootPath}/export/odt`);
       }
 

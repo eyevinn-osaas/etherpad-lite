@@ -12,8 +12,70 @@ plugins from npm, using `pnpm run plugins install ep_flubberworms` in Etherpad's
 Also see [wiki article](https://github.com/ether/etherpad-lite/wiki/Available-Plugins) for more info.
 
 You can also browse to `http://yourEtherpadInstan.ce/admin/plugins`, which will
-list all installed plugins and those available on npm. It even provides
+list all installed plugins and those in the plugin catalog. It even provides
 functionality to search through all available plugins.
+
+### Getting your plugin listed
+
+The catalog that the admin UI shows comes from
+`https://static.etherpad.org/plugins.json` (the `updateServer` setting). It
+lists only the plugins named in the
+[ether/plugin-list](https://github.com/ether/plugin-list) repository, so
+publishing a package to npm does not add it to the catalog by itself.
+
+To get a plugin listed, publish it to npm first. Then open a pull request on
+ether/plugin-list that adds it to `dependencies` in `package.json` with an
+exact published version, such as `"ep_example": "1.2.3"`. A malware check
+runs on the pull request. Once it is merged, the plugin is tested against the
+latest Etherpad release and appears in the catalog. Later releases are picked
+up automatically. Being listed does not make a plugin official; see below.
+
+The catalog does not offer every package it knows about. A plugin is left out
+when npm marks the published version as deprecated, when the plugin registry
+could not get it working against the current Etherpad release, or when it is
+on Etherpad's short list of superseded packages that break a working install
+(`src/static/js/pluginfw/pluginCatalogFilter.ts`). An already-installed plugin
+in that state is flagged as deprecated in the *Installed plugins* list rather
+than hidden. The admin UI also refuses to install such a plugin, so a stale
+page cannot get one in through the back door. Nothing is hidden or refused on
+a failed lookup — if the npm registry cannot be reached the full catalog is
+listed and installs proceed — and `pnpm run plugins i ep_<name>` on the server
+installs it anyway, for an operator who knows what they are doing.
+
+### Official and third-party plugins
+
+Anyone can publish an `ep_*` package to npm, and the Etherpad project cannot
+review all of them. The catalog marks a plugin **Official** when npm
+provenance shows that the published version was built by GitHub Actions from
+a repository in the [ether](https://github.com/ether) GitHub org. Everything
+else is labelled **Third-party**: it is not maintained by the Etherpad
+project and it runs code on your server. The admin UI asks for confirmation
+before installing a third-party plugin; official plugins install with one
+click. Updates of an installed plugin follow the same rule, and an install
+always fetches the exact version the catalog showed, so a label shown for one
+release never covers a different one.
+
+The check is done when the catalog is refreshed and cached per published
+version, so it adds no latency to browsing. It relies on npm provenance
+rather than on the package's `repository` field, its maintainer list or the
+feed's own flags, because a publisher can set any of those to whatever they
+like (`src/static/js/pluginfw/pluginTrust.ts`). A plugin from the ether org
+that has not been released with provenance yet shows as third-party until its
+next release.
+
+Placeholder packages — a `0.0.0-*` version, or no `repository` in
+package.json — are left out of the list, but a search for the exact package
+name still finds them, so you can find a package you have just published.
+
+The `pluginCatalogThirdParty` setting in `settings.json` changes this:
+
+| Value | Effect |
+| --- | --- |
+| `label` (default) | List third-party plugins with a badge; placeholders only on an exact-name search. |
+| `hide` | List official plugins only. Needs registry.npmjs.org: if it cannot be reached, nothing can be verified and the list is empty. |
+| `all` | List everything, placeholders included. |
+
+None of this affects `pnpm run plugins i ep_<name>` on the server.
 
 ## Folder structure
 
@@ -38,7 +100,7 @@ ep_<plugin>/
  ├ locales/
  │  ├ en.json            ◄─ English (US) strings
  │  └ qqq.json           ◄─ optional hints for translators
- ├ .travis.yml           ◄─ Travis CI config
+ ├ .github/workflows/   ◄─ CI workflows (backend / frontend tests, npm publish)
  ├ LICENSE
  ├ README.md
  ├ ep.json               ◄─ Etherpad plugin definition
@@ -226,7 +288,7 @@ publish your plugin.
   "author": "USERNAME (REAL NAME) <MAIL@EXAMPLE.COM>",
   "contributors": [],
   "dependencies": {"MODULE": "0.3.20"},
-  "engines": {"node": ">=12.17.0"}
+  "engines": {"node": ">=22.0.0"}
 }
 ```
 
@@ -237,6 +299,78 @@ changing their functions), you should put the necessary HTML code for such
 operations in `templates/`, in files of type ".ejs", since Etherpad uses EJS for
 HTML templating. See the following link for more information about EJS:
 <https://github.com/visionmedia/ejs>.
+
+## Plugin-namespaced pad-wide options
+
+Plugins can ride the existing `padoptions` COLLABROOM rail to store
+pad-wide settings — broadcast to every connected client, persisted with the
+pad, and honored by `enforceSettings` — instead of inventing their own
+message type and storage. The model matches how `enablePadWideSettings`
+works for native toggles like sticky chat or line numbers.
+
+### Capability detection
+
+```js
+let padOptionsPluginPassthrough = false;
+try {
+  // The require throws on Etherpad versions that predate this capability;
+  // plugins should degrade gracefully (typically falling back to a per-user
+  // cookie toggle) when the flag is missing.
+  padOptionsPluginPassthrough =
+      require('ep_etherpad-lite/node/utils/PluginCapabilities')
+          .padOptionsPluginPassthrough === true;
+} catch (_e) { /* older core */ }
+```
+
+The flag means the core has the passthrough patch *available*. Whether it
+is actually *enabled* at runtime is a separate per-instance setting — see
+below.
+
+### Runtime flag
+
+The passthrough is gated by `settings.enablePluginPadOptions`, default
+`true`. Operators who want to lock plugins out of pad-wide state can flip
+it in `settings.json`:
+
+```json
+{
+  "enablePluginPadOptions": false
+}
+```
+
+When enabled (the default), the server reflects the value to every client via
+`clientVars.enablePluginPadOptions` so plugins can detect both *capable*
+(static) and *active* (per-pad request) at the same point.
+
+### Key namespace
+
+Plugins must use keys matching `/^ep_[a-z0-9_]+$/`. The recommended pattern
+is `ep_<plugin_name>` (e.g. `ep_table_of_contents`); compose multiple
+pad-wide settings under one key as a plain object:
+
+```js
+pad.changePadOption('ep_my_plugin', {enabled: true, depth: 3});
+```
+
+The server passes through any matching key on the existing `padoptions`
+message, persists it with the pad, and broadcasts it to every connected
+client. `pad.padOptions.ep_my_plugin` reflects the latest value on every
+client.
+
+### Validation
+
+Server-side `Pad.normalizePadSettings()` enforces three rules on every
+plugin-namespaced key:
+
+- Values must round-trip through `JSON.stringify` (no functions, symbols,
+  BigInt, or circular references).
+- Each key's serialized payload must fit within **64 KB**.
+- The combined size of all `ep_*` values per pad must fit within **256 KB**.
+
+Values that fail any of these rules are dropped with a `console.warn`; the
+rest of the settings round-trip cleanly. The caps prevent a misbehaving
+plugin from bloating the persisted pad payload or the COLLABROOM
+broadcast.
 
 ## Writing and running front-end tests for your plugin
 

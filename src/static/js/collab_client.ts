@@ -26,6 +26,7 @@
 const chat = require('./chat').chat;
 const hooks = require('./pluginfw/hooks');
 const browser = require('./vendors/browser');
+import {stampAuthorOnInserts} from './stampAuthorOnInserts';
 
 // Dependency fill on init. This exists for `pad.socket` only.
 // TODO: bind directly to the socket.
@@ -46,8 +47,26 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
   let lastCommitTime = 0;
   let initialStartConnectTime = 0;
   let commitDelay = 500;
+  let pendingFlush = null;
 
   const userId = initialUserInfo.userId;
+
+  // Build the outgoing changeset and guarantee every insert carries an author.
+  // collab_client only exists after CLIENT_VARS has arrived, so `userId` is always
+  // populated here — whereas the editor can build a changeset with an empty author
+  // if the user typed before CLIENT_VARS landed (the early-typing race that the
+  // server's pad-corruption guard rejects). Stamping here is the last line of
+  // defense before the changeset goes on the wire. See stampAuthorOnInserts.
+  const prepareUserChangeset = () => {
+    const data = editor.prepareUserChangeset();
+    if (data.changeset) {
+      const stamped = stampAuthorOnInserts(data.changeset, data.apool, userId);
+      data.changeset = stamped.changeset;
+      data.apool = stamped.apool;
+    }
+    return data;
+  };
+
   // var socket;
   const userSet = {}; // userId -> userInfo
   userSet[userId] = initialUserInfo;
@@ -75,10 +94,29 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
   }
 
   const handleUserChanges = () => {
-    if (editor.getInInternationalComposition()) {
-      // handleUserChanges() will be called again once composition ends so there's no need to set up
-      // a future call before returning.
+    const composition = editor.getInInternationalComposition();
+    if (composition) {
+      // History can be requested during composition without another edit to wake the pump.
+      const flush = pendingFlush;
+      if (flush && flush.composition !== composition) {
+        flush.composition = composition;
+        void composition.then(() => {
+          if (pendingFlush === flush) handleUserChanges();
+        });
+      }
       return;
+    }
+    if (pendingFlush) {
+      // Capture local DOM edits even while a previous commit or remote revision is pending.
+      const hasUncommittedChanges = editor.incorporatePendingChanges();
+      if (!committing && !hasUncommittedChanges) {
+        pendingFlush.finish(true);
+        return;
+      }
+      if (!getSocket() || channelState !== 'CONNECTED') {
+        pendingFlush.finish(false);
+        return;
+      }
     }
     const now = Date.now();
     if ((!getSocket()) || channelState === 'CONNECTING') {
@@ -114,7 +152,7 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
     // Check if there are any pending revisions to be received from server.
     // Allow only if there are no pending revisions to be received from server
     if (!isPendingRevision) {
-      const userChangesData = editor.prepareUserChangeset();
+      const userChangesData = prepareUserChangeset();
       if (userChangesData.changeset) {
         lastCommitTime = now;
         committing = true;
@@ -139,8 +177,30 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
     }
   };
 
+  const flushPendingChanges = () => {
+    if (pendingFlush) return pendingFlush.promise;
+    let finish: (saved: boolean) => void;
+    const promise = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => finish(false), 15000);
+      finish = (saved) => {
+        clearTimeout(timer);
+        pendingFlush = null;
+        resolve(saved);
+      };
+    });
+    pendingFlush = {promise, finish, composition: null};
+    try {
+      handleUserChanges();
+    } catch (err) {
+      finish(false);
+      console.error('Could not flush pending pad changes', err);
+    }
+    return promise;
+  };
+
   const acceptCommit = () => {
     editor.applyPreparedChangesetToBase();
+    stateMessage = null;
     setStateIdle();
     try {
       callbacks.onInternalAction('commitAcceptedByServer');
@@ -204,6 +264,9 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
           return;
         }
         rev = newRev;
+        // The user can still edit while waiting to enter History. Capture those edits
+        // before applying remote changes, even if the native selection has been cleared.
+        if (pendingFlush) editor.incorporatePendingChanges();
         editor.applyChangesToBase(changeset, author, apool);
       });
     } else if (msg.type === 'ACCEPT_COMMIT') {
@@ -239,6 +302,9 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
         if (author === pad.getUserId()) {
           acceptCommit();
         } else {
+          if (pendingFlush && !editor.getInInternationalComposition()) {
+            editor.incorporatePendingChanges();
+          }
           editor.applyChangesToBase(changeset, author, apool);
         }
         if (newRev === headRev) {
@@ -355,6 +421,7 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
   const setChannelState = (newChannelState, moreInfo) => {
     if (newChannelState !== channelState) {
       channelState = newChannelState;
+      if (channelState !== 'CONNECTED') pendingFlush?.finish(false);
       callbacks.onChannelStateChange(channelState, moreInfo);
     }
   };
@@ -415,7 +482,7 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
       obj.committedChangesetAPool = stateMessage.apool;
       editor.applyPreparedChangesetToBase();
     }
-    const userChangesData = editor.prepareUserChangeset();
+    const userChangesData = prepareUserChangeset();
     if (userChangesData.changeset) {
       obj.furtherChangeset = userChangesData.changeset;
       obj.furtherChangesetAPool = userChangesData.apool;
@@ -430,7 +497,15 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
   };
 
   const setIsPendingRevision = (value) => {
+    const wasPending = isPendingRevision;
     isPendingRevision = value;
+    // After reconnect, once all pending revisions from the server have been applied
+    // (isPendingRevision transitions from true to false), flush any unsent local changes
+    // that were queued while disconnected. The handleUserChanges() call in setChannelState
+    // (CONNECTED) is not sufficient because isPendingRevision is still true at that point.
+    if (wasPending && !value) {
+      handleUserChanges();
+    }
   };
 
   const idleFuncs = [];
@@ -480,6 +555,8 @@ const getCollabClient = (ace2editor, serverVars, initialUserInfo, options, _pad)
     sendMessage,
     getCurrentRevisionNumber,
     getMissedChanges,
+    hasUnacceptedCommit: () => stateMessage != null,
+    flushPendingChanges,
     callWhenNotCommitting,
     addHistoricalAuthors: tellAceAboutHistoricalAuthors,
     setChannelState,

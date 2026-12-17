@@ -27,9 +27,11 @@ import {ErrorCaused} from "./types/ErrorCaused";
 import log4js from 'log4js';
 import pkg from '../package.json';
 import {checkForMigration} from "../static/js/pluginfw/installer";
-import axios from "axios";
+import {loadApiKey} from './handler/APIKeyHandler';
+import {ProxyAgent, setGlobalDispatcher} from 'undici';
 
 import settings from './utils/Settings';
+import {takeOverSignal} from './utils/takeOverSignal';
 
 let wtfnode: any;
 if (settings.dumpOnUncleanExit) {
@@ -38,28 +40,10 @@ if (settings.dumpOnUncleanExit) {
   wtfnode = require('wtfnode');
 }
 
-
-const addProxyToAxios = (url: URL) => {
-  axios.defaults.proxy = {
-    host: url.hostname,
-    auth: {
-      username: url.username,
-      password: url.password,
-    },
-    port: Number(url.port),
-    protocol: url.protocol,
-  }
-}
-
-if(process.env['http_proxy']) {
-  console.log("Using proxy: " + process.env['http_proxy'])
-  addProxyToAxios(new URL(process.env['http_proxy']));
-}
-
-
-if (process.env['https_proxy']) {
-  console.log("Using proxy: " + process.env['https_proxy'])
-  addProxyToAxios(new URL(process.env['https_proxy']));
+const proxyUrl = process.env['https_proxy'] || process.env['http_proxy'];
+if (proxyUrl) {
+  console.log("Using proxy: " + proxyUrl);
+  setGlobalDispatcher(new ProxyAgent(proxyUrl));
 }
 
 
@@ -128,6 +112,11 @@ exports.start = async () => {
   startDoneGate = new Gate();
   state = State.STARTING;
   try {
+    // Load the HTTP API key before anything can serve an API request. This is
+    // done here rather than at import time so that importing the handler (the
+    // plugin CLI and other tooling do) performs no file I/O.
+    loadApiKey();
+
     // Check if the Etherpad version is up to date
     check();
 
@@ -136,38 +125,56 @@ exports.start = async () => {
     // @ts-ignore
     stats.gauge('memoryUsageHeap', () => process.memoryUsage().heapUsed);
 
-    process.on('uncaughtException', (err: ErrorCaused) => {
-      logger.debug(`uncaught exception: ${err.stack || err}`);
+    // These process-global handlers turn ANY uncaught exception / unhandled
+    // rejection / termination signal into a full Etherpad shutdown + exit.
+    // That is correct for a real Etherpad process, but catastrophic when
+    // server.start() is called in-process by a test runner (mocha): a single
+    // leaked promise rejection from any one test would call exports.exit()
+    // and tear down the whole suite mid-run — the long-standing Windows
+    // "silent ELIFECYCLE" flake (root-caused via a procdump capture showing
+    // node::ReallyExit firing from a microtask). Only install them when
+    // server.ts is the program entry point (production). Under a test runner
+    // require.main is the runner, not this module, and mocha's own per-test
+    // uncaughtException/unhandledRejection handling fails the offending test
+    // instead of killing the process. (This mirrors the existing
+    // `if (require.main === module) exports.start()` idiom at the bottom of
+    // this file — embedders that call start() programmatically are likewise
+    // responsible for their own process lifecycle.)
+    if (require.main === module) {
+      process.on('uncaughtException', (err: ErrorCaused) => {
+        logger.debug(`uncaught exception: ${err.stack || err}`);
 
-      // eslint-disable-next-line promise/no-promise-in-callback
-      exports.exit(err)
-          .catch((err: ErrorCaused) => {
-            logger.error('Error in process exit', err);
-            // eslint-disable-next-line n/no-process-exit
-            process.exit(1);
-          });
-    });
-    // As of v14, Node.js does not exit when there is an unhandled Promise rejection. Convert an
-    // unhandled rejection into an uncaught exception, which does cause Node.js to exit.
-    process.on('unhandledRejection', (err: ErrorCaused) => {
-      logger.debug(`unhandled rejection: ${err.stack || err}`);
-      throw err;
-    });
-
-    for (const signal of ['SIGINT', 'SIGTERM'] as NodeJS.Signals[]) {
-      // Forcibly remove other signal listeners to prevent them from terminating node before we are
-      // done cleaning up. See https://github.com/andywer/threads.js/pull/329 for an example of a
-      // problematic listener. This means that exports.exit is solely responsible for performing all
-      // necessary cleanup tasks.
-      for (const listener of process.listeners(signal)) {
-        removeSignalListener(signal, listener);
-      }
-      process.on(signal, exports.exit);
-      // Prevent signal listeners from being added in the future.
-      process.on('newListener', (event, listener) => {
-        if (event !== signal) return;
-        removeSignalListener(signal, listener);
+        // eslint-disable-next-line promise/no-promise-in-callback
+        exports.exit(err)
+            .catch((err: ErrorCaused) => {
+              logger.error('Error in process exit', err);
+              // eslint-disable-next-line n/no-process-exit
+              process.exit(1);
+            });
       });
+      // As of v14, Node.js does not exit when there is an unhandled Promise
+      // rejection. Convert an unhandled rejection into an uncaught exception,
+      // which does cause Node.js to exit.
+      process.on('unhandledRejection', (err: ErrorCaused) => {
+        logger.debug(`unhandled rejection: ${err.stack || err}`);
+        throw err;
+      });
+
+      for (const signal of ['SIGINT', 'SIGTERM'] as NodeJS.Signals[]) {
+        // Forcibly remove other signal listeners to prevent them from
+        // terminating node before we are done cleaning up. See
+        // https://github.com/andywer/threads.js/pull/329 for an example of a
+        // problematic listener. This means that exports.exit is solely
+        // responsible for performing all necessary cleanup tasks.
+        // takeOverSignal adds exports.exit before removing the others so that
+        // a signal received during startup is not dropped (#8421).
+        takeOverSignal(signal, exports.exit, removeSignalListener);
+        // Prevent signal listeners from being added in the future.
+        process.on('newListener', (event, listener) => {
+          if (event !== signal) return;
+          removeSignalListener(signal, listener);
+        });
+      }
     }
 
     await db.init();
@@ -194,6 +201,17 @@ exports.start = async () => {
   state = State.RUNNING;
   // @ts-ignore
   startDoneGate.resolve();
+
+  // Once the server is RUNNING, /health responds 200 — that is the implicit
+  // health signal the updater's pending-verification timer is waiting for.
+  // Wrapped in try/catch because it must never block startup on a bug here.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const updater = require('./updater');
+    if (typeof updater.markBootHealthy === 'function') updater.markBootHealthy();
+  } catch (err) {
+    logger.debug(`markBootHealthy: ${(err as Error).message}`);
+  }
 
   // Return the HTTP server to make it easier to write tests.
   return express.server;

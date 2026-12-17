@@ -2,14 +2,14 @@
 
 // As of v14, Node.js does not exit when there is an unhandled Promise rejection. Convert an
 // unhandled rejection into an uncaught exception, which does cause Node.js to exit.
-import util from "node:util";
 import fs from 'node:fs';
 import log4js from 'log4js';
 import readline from 'readline';
-import {Database, DatabaseType} from "ueberdb2";
+import type {DatabaseType} from "ueberdb2";
 import process from "node:process";
 
 import settings from 'ep_etherpad-lite/node/utils/Settings';
+import {withDbSettingsDefaults} from 'ep_etherpad-lite/node/db/dbSettingsDefaults';
 process.on('unhandledRejection', (err) => { throw err; });
 const startTime = Date.now();
 
@@ -57,9 +57,11 @@ const unescape = (val: string) => {
     writeInterval: 100,
     json: false, // data is already json encoded
   };
+  // ueberdb2 is ESM-only; load it via dynamic import.
+  const {Database} = await import('ueberdb2');
   const db = new Database( // eslint-disable-line new-cap
       settings.dbType as DatabaseType,
-      settings.dbSettings,
+      withDbSettingsDefaults(settings.dbType, settings.dbSettings, console),
       dbWrapperSettings,
       log4js.getLogger('ueberDB'));
 
@@ -69,8 +71,7 @@ const unescape = (val: string) => {
   if (!sqlFile) throw new Error('Use: node importSqlFile.js $SQLFILE');
 
   log('initializing db');
-  const initDb = await util.promisify(db.init.bind(db));
-  await initDb(null);
+  await db.init();
   log('done');
 
   log(`Opening ${sqlFile}...`);
@@ -86,8 +87,7 @@ const unescape = (val: string) => {
       value = value.substring(0, value.length - 2);
       console.log(`key: ${key} val: ${value}`);
       console.log(`unval: ${unescape(value)}`);
-      // @ts-ignore
-      db.set(key, unescape(value), null);
+      await db.set(key, unescape(value));
       keyNo++;
       if (keyNo % 1000 === 0) log(` ${keyNo}`);
     }
@@ -96,9 +96,7 @@ const unescape = (val: string) => {
   process.stdout.write('done. waiting for db to finish transaction. ' +
                        'depended on dbms this may take some time..\n');
 
-  const closeDB = util.promisify(db.close.bind(db));
-  // @ts-ignore
-  await closeDB(null);
+  await db.close();
   log(`finished, imported ${keyNo} keys.`);
   process.exit(0)
 })();
