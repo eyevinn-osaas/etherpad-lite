@@ -1,3 +1,54 @@
+# 3.3.30
+
+3.3.30 fixes one problem in session transfer that let anyone who can reach the server fill its database and disk without bound. Upgrading is strongly recommended.
+
+### Security
+
+- **Session transfer — transfers require a known author cookie, are size-capped and rate limited (#8716).** The "transfer session to another device" feature (`POST /tokenTransfer`) accepted any value in the author token cookie without checking it, stored up to about 100 KB of preferences per request, had no rate limit, and never deleted records that were not redeemed (they only stopped being redeemable after 5 minutes). Anyone able to reach the server, without logging in, could grow the database and disk without bound by repeating the request; this affects 2.6.0 through 3.3.29. A transfer is now created only when the author token cookie holds a valid token already known to the server — otherwise you get the existing "No author cookie to transfer" error — stored preferences are capped at 4 KB (larger ones are dropped and the transfer still works), expired transfers that were never redeemed are removed by a background cleanup that runs shortly after start and every 15 minutes, and the route is rate limited per IP by the new `tokenTransferRateLimiting` setting (default 60 requests per 5 minutes, Docker variables `TOKEN_TRANSFER_RATE_LIMIT_WINDOW` and `TOKEN_TRANSFER_MAX_REQ_PER_IP`). Reported by Xuetao Cai (@JeffreyCN282).
+
+### Notes
+
+- **Plugins — "transfer session" reports "No author cookie to transfer" for logged-in users on sites running ep_stable_authorid.** On sites running ep_stable_authorid (or another plugin with a `getAuthorId` hook that maps logged-in users by username), the option now shows the "No author cookie to transfer" error for logged-in users; they can simply log in on the other device to get the same author. Guests are unaffected. A plugin update hiding the option for logged-in users will follow (ether/ep_stable_authorid#106).
+
+# 3.3.29
+
+3.3.29 fixes two problems in how the server handles form uploads that let anyone who can reach it fill its disk or stop it with one request. Upgrading is strongly recommended.
+
+### Security
+
+- **HTTP API — these routes read form fields only, never store uploaded files, and cap body size (#8713).** The HTTP API, the OAuth2 interaction route (`/interaction/:uid`) and `/jserror` parsed `multipart/form-data` before looking at the API key, using formidable's defaults — up to 200 MiB per file — and never deleted the uploaded files from the temporary directory, while `/jserror` also stored bodies of `application/octet-stream` of any size. Anyone able to reach the server, without an API key, could fill its disk; form-encoded bodies were unbounded as well, so large requests could use a lot of memory, and pad import left the extra uploaded file parts behind. These routes now read form fields only and never write file parts to disk, answering 413 when they receive one; any other content type gets 415; and bodies are capped by the new `apiMaxBodySize` setting (default 10 MB, Docker variable `API_MAX_BODY_SIZE`). Pad import accepts only the first file part and removes every temporary upload. API requests sent as forms larger than 10 MB now fail with 413 — raise `apiMaxBodySize` if you post larger `setText`/`setHTML` content — `/jserror` without `errorInfo` returns 400 instead of 500, and an oversized pad import returns the proper "file too large" error instead of a 500. Reported by Zimam Lutfi.
+- **Form parsing — an unusual content transfer encoding no longer stops the server (follow-up to #8713).** A multipart field part carrying a `Content-Transfer-Encoding: 7bit` or `8bit` header made the form parser throw outside any error handler, and the server process exited: one unauthenticated request to the API, `/jserror`, the OAuth2 interaction route or pad import was enough. Part handling is guarded now — `7bit` and `8bit` are read as UTF-8, unknown encodings get a 400, and an error while reading a part fails only the request it belongs to. Found by the Etherpad maintainers while reviewing the fix for the previous report.
+
+### Notable fixes
+
+- **Import — ordered lists restart their numbering (#8693, thanks @PedroFlores199).** Importing HTML or a document containing several separate numbered lists continued the numbering from the previous list instead of starting again at 1. Each list is numbered on its own now.
+- **TXT export — nested list numbering matches the editor (#8640, thanks @farisbasha).** Ordered list numbering in TXT exports followed a different scheme than the editor used for nested lists; both agree now.
+- **Mobile — the toolbar stays fixed while the keyboard is open (#8672).** On iPhone the editing toolbar jumped out of place when the on-screen keyboard opened. It stays fixed now.
+- **Export — the sanitizer closes further edge cases (#8702).** More ways of slipping past the default-deny rules applied to export HTML are handled.
+- **README and site — a Sponsors section (#8683).** The project's sponsors are listed in the README and on the website.
+
+### Dependencies
+
+`cross-spawn` 8.0.0, `mysql2` 3.27.0, `mssql` 12.8.9 and `rate-limiter-flexible` 11.8.0 updated, together with the admin UI and other development dependencies. Etherpad now boots on MySQL on every pull request (#8703), and the LibreOffice export tests run on Linux (#8704).
+
+# 3.3.28
+
+3.3.28 closes two problems in code paths that handle untrusted input: one that let anyone able to open a pad crash the server with a single message, and one where an export could pull local files into the exported document. It also fixes two long-standing export bugs. Upgrading is recommended.
+
+### Security
+
+- **Timeslider — `CHANGESET_REQ` rejects invalid granularities (#8688).** The socket message `CHANGESET_REQ`, which the timeslider and history use to fetch revisions, accepted any integer `granularity`, including `0` and negative values. With a start revision above the pad's head revision and a negative granularity, the server's changeset loop never ended: it blocked Node's event loop and grew memory until the process crashed, so anyone able to open a pad — read-only pads included, with no login required under default settings — could take the server down with one message. `granularity` must now be a positive integer, the start revision is clamped before the end revision is computed, and requests that fail these checks are rejected without the pad being read. Reported by Madhava (Qohere).
+- **Export — the HTML sanitizer refuses everything except inline images and fragments (#8690).** The sanitizer that runs over export HTML, before LibreOffice (`soffice`) and html-to-docx conversion, only blocked URLs carrying a scheme or a `..` segment, so absolute paths such as `/etc/passwd` and bare relative paths in subresource attributes (`img src` and the like) reached the converter. When a plugin put user-controlled tags into the export HTML, those paths let the converter read local files into the exported document. The sanitizer now works default-deny: only inline `data:image/(png|jpeg|gif|webp|bmp);base64` URLs and `#fragment` references survive, and `srcset` candidates, CSS `url()` in style blocks and in attributes, `meta` refresh, raw-text elements, CDATA sections and control characters are handled as well. Reported by DQuang (@dquangpt), and independently by Madhava (Qohere).
+
+### Notable fixes
+
+- **Export — links keep their query strings (#8690).** Links in exports were escaped twice, turning `&amp;` into `&amp;amp;`, which broke URLs with query strings in every export format built on the HTML. They are escaped once now.
+- **Export — font size, colour and family survive the sanitizer (#8690).** Text styled through `ep_font_size`, `ep_font_color` and `ep_font_family` lost its formatting in exports, because the sanitizer stripped the class attributes carrying that styling. Those classes are kept again.
+
+### Dependencies
+
+`mssql` 12.8.5, `mongodb` 7.10.1, `nodemailer` 10.6.7, `jsdom` 31.3.0 and `mysql2` 3.26.7 updated, together with `oxc-minify` and other development dependencies.
+
 # 3.3.27
 
 3.3.27 tightens how session transfer codes are redeemed and fixes several problems with pads, history and pad retention. Upgrading is recommended.

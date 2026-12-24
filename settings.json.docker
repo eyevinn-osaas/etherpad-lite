@@ -247,6 +247,21 @@
   "adminEmail": null,
 
   /*
+   * Security contacts served at /.well-known/security.txt (RFC 9116), also at
+   * the legacy /security.txt. Null (the default) answers 404 on both paths.
+   * Each entry is an email address or a mailto:, https:// or tel: URI; invalid
+   * entries are skipped with a warning. This variable carries a single
+   * contact, e.g. SECURITY_CONTACT="admin@example.org"; use settings.json for
+   * an ordered list of several.
+   *
+   * The address is published publicly at /.well-known/security.txt, so use a
+   * role address (security@your-domain), not a personal one. The Etherpad
+   * project only uses it to warn you about security problems with your
+   * instance; other people may use it to report security issues to you.
+   */
+  "securityContact": "${SECURITY_CONTACT:null}",
+
+  /*
    * SMTP transport. host=null keeps log-only behaviour; set host+from to send
    * real mail via nodemailer (lazy-loaded). Pulls from env vars by default —
    * leave the template as-is and provide MAIL_HOST / MAIL_FROM at runtime.
@@ -818,6 +833,20 @@
     "max": "${IMPORT_EXPORT_MAX_REQ_PER_IP:10}"
   },
 
+
+  /*
+   * Creating a session transfer code (POST /tokenTransfer) is rate limited per
+   * IP. The default is generous for normal use and only bounds how fast
+   * records can be created.
+   */
+  "tokenTransferRateLimiting": {
+    // duration of the rate limit window (milliseconds)
+    "windowMs": "${TOKEN_TRANSFER_RATE_LIMIT_WINDOW:300000}",
+
+    // maximum number of requests per IP to allow during the rate limit window
+    "max": "${TOKEN_TRANSFER_MAX_REQ_PER_IP:60}"
+  },
+
   /*
    * From Etherpad 1.8.3 onwards, the maximum allowed size for a single imported
    * file is always bounded.
@@ -825,6 +854,15 @@
    * File size is specified in bytes. Default is 50 MB.
    */
   "importMaxFileSize": "${IMPORT_MAX_FILE_SIZE:52428800}", // 50 * 1024 * 1024
+
+  /*
+   * The maximum allowed size for a single form-encoded or multipart HTTP API
+   * request body. These requests carry form fields only and never an upload,
+   * so their size is bounded.
+   *
+   * Size is specified in bytes. Default is 10 MB.
+   */
+  "apiMaxBodySize": "${API_MAX_BODY_SIZE:10485760}", // 10 * 1024 * 1024
 
   /*
    * From Etherpad 1.8.5 onwards, when Etherpad is in production mode commits from individual users are rate limited

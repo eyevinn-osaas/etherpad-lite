@@ -39,6 +39,7 @@ import {parse as parseJsonc, printParseErrorCode, ParseError} from 'jsonc-parser
 import log4js from 'log4js';
 import {createHash} from 'node:crypto';
 import randomString from './randomstring';
+import {parseSecurityContacts} from './securityContacts';
 const suppressDisableMsg = ' -- To suppress these warning messages change ' +
     'suppressErrorsInPadText to true in your settings.json\n';
 import _ from 'underscore';
@@ -355,6 +356,10 @@ export type SettingsType = {
     windowMs?: number,
     max: number,
   },
+  tokenTransferRateLimiting: {
+    windowMs?: number,
+    max: number,
+  },
   commitRateLimiting: {
     duration: number,
     points: number,
@@ -362,6 +367,7 @@ export type SettingsType = {
     burstPoints?: number,
   },
   importMaxFileSize: number,
+  apiMaxBodySize: number,
   enableAdminUITests: boolean,
   lowerCasePadIds: boolean,
   randomVersionString: string,
@@ -395,6 +401,17 @@ export type SettingsType = {
   },
   adminEmail: string | null,
   /**
+   * Contacts for the RFC 9116 security.txt endpoint (/.well-known/security.txt
+   * and the legacy /security.txt). Null (the default) means no contact is
+   * configured and both paths answer 404. A value is either a single entry or
+   * an array of entries; each entry is a plain email address ("admin@example.org",
+   * served as "mailto:admin@example.org") or a URI starting with "mailto:",
+   * "https://" or "tel:". Entries containing control characters or whitespace,
+   * and anything else (including http:// URLs), are skipped with a warning at
+   * settings load time. See src/node/utils/securityContacts.ts.
+   */
+  securityContact: string | string[] | null,
+  /**
    * SMTP transport for outbound admin notifications (updater + future
    * features). Null `host` disables outbound mail — the Notifier still runs
    * and dedupe state is updated, but messages only log `(would send email)`.
@@ -417,6 +434,14 @@ export type SettingsType = {
  * restart as it does after a fresh start.
  */
 const DEFAULT_AUTHENTICATION_METHOD = 'sso';
+
+/**
+ * Built-in default for `securityContact`. reloadSettings() restores this
+ * before applying the configuration files, so removing the key from
+ * settings.json/credentials.json stops publishing security.txt after an
+ * in-process restart instead of leaving the old address public.
+ */
+const DEFAULT_SECURITY_CONTACT: string | string[] | null = null;
 
 const settings: SettingsType = {
   /* Root path of the installation */
@@ -674,6 +699,12 @@ const settings: SettingsType = {
    * Null disables outbound mail from the updater.
    */
   adminEmail: null,
+  /**
+   * Security contacts served at /.well-known/security.txt (RFC 9116). Null
+   * disables the endpoint entirely — Etherpad never invents a contact. Set to
+   * an email address, a mailto:/https:// or tel: URI, or an array of those.
+   */
+  securityContact: DEFAULT_SECURITY_CONTACT,
   /**
    * SMTP transport for outbound admin notifications. Null `host` keeps the
    * legacy log-only behaviour. Set `host`+`from` (and optionally `auth`) to
@@ -947,6 +978,19 @@ const settings: SettingsType = {
     max: 10,
   },
   /*
+ * Creating a session transfer code (POST /tokenTransfer) is rate limited per
+ * IP as well. The default is generous for normal use — a visitor transfers a
+ * session once or twice — and only bounds how fast records can be created.
+ *
+ * See https://github.com/nfriedly/express-rate-limit for more options
+ */
+  tokenTransferRateLimiting: {
+    // duration of the rate limit window (milliseconds)
+    windowMs: 300000,
+    // maximum number of requests per IP to allow during the rate limit window
+    max: 60,
+  },
+  /*
  * From Etherpad 1.9.0 onwards, commits from individual users are rate limited
  *
  * Limits apply per connection (browser tab), not per IP, so clients sharing an
@@ -974,6 +1018,14 @@ const settings: SettingsType = {
  * File size is specified in bytes. Default is 50 MB.
  */
   importMaxFileSize: 50 * 1024 * 1024,
+  /*
+ * The maximum allowed size for a single form-encoded or multipart HTTP API
+ * request body. Endpoints of the HTTP API read form fields only and never
+ * accept an upload, so their request bodies are bounded.
+ *
+ * Size is specified in bytes. Default is 10 MB.
+ */
+  apiMaxBodySize: 10 * 1024 * 1024,
   /*
  * Disable Admin UI tests
  */
@@ -1270,12 +1322,25 @@ const lookupEnvironmentVariables = (obj: MapArrayType<any>) => {
 
     replaceEnvs(obj);
 
-    // Add plugin ENV variables
+    return applyEnvVariableOverrides(obj);
+};
 
-    /**
-     * If the key contains a double underscore, it's a plugin variable
-     * E.g.
-     */
+/**
+ * Applies the `EP__<path>` environment variable overrides onto `obj`.
+ *
+ * A variable whose name contains a double underscore becomes a nested
+ * configuration object: `EP__ep_webrtc__enabled=true` sets
+ * `settings.ep_webrtc.enabled`, and `EP__soffice=/usr/bin/soffice` sets
+ * `settings.soffice`. This is how plugins receive their configuration from the
+ * environment, but the mechanism is not limited to `ep_*` blocks.
+ *
+ * It used to live inline in lookupEnvironmentVariables(), which meant the
+ * overrides were silently dropped whenever no settings file existed on disk:
+ * parseSettings() returns null before performing any substitution at all. That
+ * is the normal state of a bare checkout and of CI, so the loop now lives here
+ * and reloadSettings() calls it independently of the files.
+ */
+const applyEnvVariableOverrides = (obj: MapArrayType<any>): MapArrayType<any> => {
     let treeEntries = new Map<string, string | undefined>
     const root = new SettingsNode("EP")
 
@@ -1284,17 +1349,10 @@ const lookupEnvironmentVariables = (obj: MapArrayType<any>) => {
         treeEntries.set(env, envVal)
     }
     treeEntries.forEach((value, key) => {
-        let pathToKey = key.split("__")
-        let currentNode = root
-        let depth = 0
-        depth++
-        currentNode.addChild(pathToKey, value!)
+        root.addChild(key.split("__"), value!)
     })
 
-    //console.log(root.collectFromLeafsUpwards())
-    const rooting = root.collectFromLeafsUpwards()
-    obj = Object.assign(obj, rooting)
-    return obj;
+    return Object.assign(obj, root.collectFromLeafsUpwards());
 };
 
 
@@ -1305,9 +1363,19 @@ export const reloadSettings = () => {
     // in-process restart while a fresh start would use the built-in default.
     // Reset authenticationMethod first so the two agree.
     settings.authenticationMethod = DEFAULT_AUTHENTICATION_METHOD;
+    // Same for securityContact: a removed contact must stop being served at
+    // /.well-known/security.txt right away, not only on the next full start.
+    settings.securityContact = DEFAULT_SECURITY_CONTACT;
 
     const settingsParsed = parseSettings(settings?.settingsFilename, true);
     const credentials = parseSettings(settings.credentialsFilename, false);
+    if (settingsParsed == null) {
+        // No settings.json on disk (bare checkout, CI): parseSettings() returned
+        // null without performing any environment variable substitution, so apply
+        // the EP__* overrides here too. Inert unless such variables are set, and
+        // applied first so that a settings file always wins.
+        storeSettings(applyEnvVariableOverrides({}));
+    }
     storeSettings(settingsParsed);
     storeSettings(credentials);
 
@@ -1351,6 +1419,17 @@ export const reloadSettings = () => {
           `socketIo.crossOriginPadSockets="${settings.socketIo.crossOriginPadSockets}" is ` +
           `not one of ${validCrossOriginPadSockets.join(', ')}; falling back to "reject".`);
       settings.socketIo.crossOriginPadSockets = 'reject';
+    }
+
+    // Validate `securityContact`. Invalid entries are skipped by the
+    // security.txt route, so warn once here (at settings load) rather than on
+    // every request — otherwise a typo would be invisible to the operator.
+    const {rejected: rejectedSecurityContacts} = parseSecurityContacts(settings.securityContact);
+    if (rejectedSecurityContacts.length > 0) {
+      logger.warn(
+          `Ignoring invalid securityContact entr${rejectedSecurityContacts.length === 1 ? 'y' : 'ies'}: ` +
+          `${JSON.stringify(rejectedSecurityContacts)}. Each entry must be an email address or a ` +
+          `mailto:, https:// or tel: URI.`);
     }
 
     // Validate `privacyBanner.dismissal`. The client treats every value other
